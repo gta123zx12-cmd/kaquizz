@@ -44,8 +44,10 @@ interface ProviderConfig {
     defaultHeaders?: Record<string, string>;
     /** Only zero-cost catalog entries may be used (OpenRouter). */
     freeOnly?: boolean;
-    /** Paid models only: skip catalog entries whose id contains "free". */
-    skipFree?: boolean;
+    /** Free models only: keep catalog entries whose id contains "free". */
+    freeIdsOnly?: boolean;
+    /** Re-read the provider catalog on every request instead of caching it. */
+    refreshAlways?: boolean;
     /**
      * Known-good chat models, matched as substrings of the catalog id and
      * ranked by position. Catalog entries that match these float to the front
@@ -185,24 +187,8 @@ function getProviders(): ProviderConfig[] {
                 "User-Agent": "kaquiz/1.0",
                 "x-opencode-session": OPENCODE_SESSION_ID,
             },
-            skipFree: true,
-            preferred: [
-                "glm-5.3-flash",
-                "qwen3.8-flash",
-                "gemini-4-argon",
-                "claude-haiku-5-5",
-                "gpt-5.6-luna",
-                "gpt-6-luna",
-                "minimax-m3.1-flash",
-                "minimax-m3",
-                "deepseek-v4.1-flash",
-                "kimi-k3",
-                "qwen3.7-plus",
-                "glm-5.4",
-                "qwen3.8-max",
-                "kimi-k3.1-pro",
-                "deepseek-v4-pro",
-            ],
+            freeIdsOnly: true,
+            refreshAlways: true,
         },
         {
             name: "openrouter",
@@ -328,6 +314,8 @@ export function getClient(provider: ProviderName): OpenAI {
     return client;
 }
 
+const catalogCache = new Map<ProviderName, { fetchedAt: number; entries: CatalogEntry[] }>();
+
 /** Reads every catalog entry a provider advertises. */
 async function fetchCatalog(config: ProviderConfig): Promise<CatalogEntry[]> {
     if (!config.apiKey) {
@@ -335,11 +323,18 @@ async function fetchCatalog(config: ProviderConfig): Promise<CatalogEntry[]> {
         return [];
     }
 
+    if (!config.refreshAlways) {
+        const cached = catalogCache.get(config.name);
+        if (cached && Date.now() - cached.fetchedAt < CATALOG_TTL_MS) return cached.entries;
+    }
+
     try {
         const models = await getClient(config.name).models.list({
             timeout: CATALOG_TIMEOUT_MS,
         });
-        return models.data as CatalogEntry[];
+        const entries = models.data as CatalogEntry[];
+        catalogCache.set(config.name, { fetchedAt: Date.now(), entries });
+        return entries;
     } catch (error) {
         console.error(`[AI] ${config.name}: failed to list models —`, (error as Error).message);
         return [];
@@ -414,7 +409,7 @@ function rankCandidates(entries: CatalogEntry[], config: ProviderConfig): ModelC
         if (entry.type && entry.type !== "chat") continue;
         if (!outputsText(entry) || isNonChatModel(id)) continue;
         if (config.freeOnly && !isFreeOpenRouterModel(entry)) continue;
-        if (config.skipFree && /free/i.test(id)) continue;
+        if (config.freeIdsOnly && !/free/i.test(id)) continue;
 
         seen.add(id);
         scored.push({
@@ -500,15 +495,17 @@ let inFlight: Promise<ModelCandidate[]> | null = null;
  * once per provider.
  */
 export async function resolveModelChain(): Promise<ModelCandidate[]> {
-    if (chainCache && Date.now() - chainCache.fetchedAt < CATALOG_TTL_MS) {
+    const providers = getProviders();
+    const alwaysFresh = providers.some((provider) => provider.refreshAlways && provider.apiKey);
+
+    if (!alwaysFresh && chainCache && Date.now() - chainCache.fetchedAt < CATALOG_TTL_MS) {
         return applyCooldowns(chainCache.chain);
     }
 
     // Collapse concurrent refreshes into one.
-    if (inFlight) return applyCooldowns(await inFlight);
+    if (!alwaysFresh && inFlight) return applyCooldowns(await inFlight);
 
     inFlight = (async () => {
-        const providers = getProviders();
         const perProvider = await Promise.all(providers.map((config) => listCandidates(config)));
 
         const chain = perProvider.flat();
@@ -521,7 +518,7 @@ export async function resolveModelChain(): Promise<ModelCandidate[]> {
     try {
         const chain = await inFlight;
         // Don't cache an empty chain — a provider outage should be retried soon.
-        if (chain.length > 0) chainCache = { fetchedAt: Date.now(), chain };
+        if (!alwaysFresh && chain.length > 0) chainCache = { fetchedAt: Date.now(), chain };
         return applyCooldowns(chain);
     } finally {
         inFlight = null;
