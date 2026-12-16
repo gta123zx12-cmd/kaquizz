@@ -47,18 +47,25 @@ export interface GenerationResult {
     error?: string;
 }
 
-export const MAX_GENERATION_ROUNDS = 6;
+export const MAX_GENERATION_ROUNDS = 30;
 
 /**
- * Two rounds in a row that add nothing mean the remaining budget would be
- * wasted: every provider was already tried for this round's questions.
+ * Consecutive rounds that add nothing before giving up. Kept above one so a
+ * temporary outage of the first provider still gets retried after its cooldown.
  */
-const MAX_ROUNDS_WITHOUT_PROGRESS = 2;
+const MAX_ROUNDS_WITHOUT_PROGRESS = 3;
 
 /** Safety valve so a slow provider chain cannot keep the page busy forever. */
 const TOTAL_TIME_LIMIT_MS = 9 * 60 * 1000;
 
 const MAX_QUESTIONS = 50;
+
+/**
+ * Questions requested per HTTP round. Small batches finish inside the per-call
+ * timeout even on slow free models, and each response lets the UI show how many
+ * questions are already done instead of waiting for the whole target.
+ */
+const QUESTIONS_PER_ROUND = 5;
 
 const ENDPOINT = "/api/ai/generate-questions";
 
@@ -123,7 +130,7 @@ export async function generateQuestionsUntilComplete({
                 body: JSON.stringify({
                     topic,
                     difficulty,
-                    count: goal - collected.length,
+                    count: Math.min(QUESTIONS_PER_ROUND, goal - collected.length),
                     existingQuestions: collected.map((question) => question.questionText),
                     ...(sourceText?.trim() ? { sourceText: sourceText.trim() } : {}),
                 }),

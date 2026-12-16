@@ -456,20 +456,32 @@ export default function NewQuizPage() {
                                         <div className="animate-bounce-in grid gap-2" aria-live="polite">
                                             <p className="flex items-center justify-center gap-2 text-sm font-bold text-ink">
                                                 <Loader2 className="size-4 animate-spin" />
+                                                กำลังสร้างคำถาม... ได้แล้ว {generationProgress?.done ?? 0}/{aiTargetCount} ข้อ
                                                 {generationProgress && generationProgress.round > 1
-                                                    ? `กำลังเติมคำถามที่ยังขาด ${generationProgress.target - generationProgress.done} ข้อ (รอบสำรอง ${generationProgress.round - 1})`
-                                                    : `AI กำลังสร้างคำถาม ${aiTargetCount} ข้อในครั้งเดียว...`}
+                                                    ? ` (รอบ ${generationProgress.round})`
+                                                    : ""}
                                             </p>
                                             <div
                                                 className="relative h-3 w-full overflow-hidden border-[3px] border-line bg-paper"
                                                 role="progressbar"
                                                 aria-label={`กำลังสร้างคำถาม ${aiTargetCount} ข้อ`}
+                                                aria-valuemin={0}
+                                                aria-valuemax={aiTargetCount}
+                                                aria-valuenow={generationProgress?.done ?? 0}
                                             >
-                                                <div className="kq-indeterminate-progress absolute inset-y-0 w-1/3 bg-candy" />
+                                                <div
+                                                    className="absolute inset-y-0 left-0 bg-candy transition-all duration-500"
+                                                    style={{
+                                                        width: `${Math.min(
+                                                            100,
+                                                            Math.round(((generationProgress?.done ?? 0) / aiTargetCount) * 100)
+                                                        )}%`,
+                                                    }}
+                                                />
                                             </div>
                                             <p className="text-center text-xs font-semibold text-muted-foreground">
-                                                AI กำลังเขียนคำถาม ตัวเลือก และตรวจคำถามซ้ำ โดยทั่วไปใช้เวลาประมาณ 20–60 วินาที
-                                                ระบบจะลองโมเดลสำรองให้อัตโนมัติเมื่อโมเดลหลักไม่ตอบ
+                                                ระบบสร้างเป็นชุดย่อยและอัปเดตจำนวนข้อที่เสร็จแล้ว
+                                                พร้อมลองโมเดลและ Provider สำรองให้อัตโนมัติจนครบจำนวน
                                             </p>
                                         </div>
                                     )}

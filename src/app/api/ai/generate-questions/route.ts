@@ -17,7 +17,7 @@ import { areQuestionsSimilar, dedupeQuestions } from "@/lib/ai/question-dedupe";
  * their whole output allowance on hidden reasoning, so a long per-call timeout
  * makes fallback effectively useless.
  */
-const PER_CALL_TIMEOUT_MS = 35_000;
+const PER_CALL_TIMEOUT_MS = 30_000;
 
 /** Don't start a model call we cannot finish, plus room to build the response. */
 const MIN_CALL_MS = 6_000;
@@ -229,9 +229,17 @@ Rules:
     // OpenRouter rejects it on endpoints where reasoning is mandatory, hence
     // the retry below; other providers reject unknown parameters entirely, so
     // it is scoped to OpenRouter in the first place.
-    const wantsReasoningOff = provider === "openrouter" && isReasoningModel(model);
+    let disableReasoning = provider === "openrouter" && isReasoningModel(model);
+    // OpenCode's free models are reasoning models. First try to turn thinking
+    // off entirely; if the model refuses, step through the lowest supported
+    // effort level (minimal → low → medium → high …) until one is accepted.
+    // A rejection is a fast 400, while a timeout is handled as a model failure
+    // and falls through to the next provider instead of retrying slower levels.
+    const REASONING_EFFORT_LADDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let reasoningEffort: string | undefined = provider === "opencode" ? "none" : undefined;
+    const triedEfforts = new Set<string>();
 
-    const requestBody = (disableReasoning: boolean) => ({
+    const requestBody = (disableReasoningNow: boolean, reasoningEffortNow?: string) => ({
         model,
         messages: [
             { role: "system", content: SYSTEM_PROMPT },
@@ -242,25 +250,54 @@ Rules:
         // with the question count while retaining a ceiling for providers that
         // expose very large context windows.
         max_tokens: Math.min(64_000, Math.max(4_000, batchCount * 800)),
-        ...(disableReasoning ? { reasoning: { enabled: false } } : {}),
+        ...(disableReasoningNow ? { reasoning: { enabled: false } } : {}),
+        ...(reasoningEffortNow ? { reasoning_effort: reasoningEffortNow } : {}),
     }) as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;
 
     try {
-        try {
-            completion = await client.chat.completions.create(requestBody(wantsReasoningOff), {
-                timeout: timeoutMs,
-                signal: controller.signal,
-            });
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (!wantsReasoningOff || !/reasoning/i.test(message)) throw error;
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= REASONING_EFFORT_LADDER.length + 1; attempt++) {
+            try {
+                completion = await client.chat.completions.create(requestBody(disableReasoning, reasoningEffort), {
+                    timeout: timeoutMs,
+                    signal: controller.signal,
+                });
+                break;
+            } catch (error) {
+                lastError = error;
+                const message = error instanceof Error ? error.message : String(error);
 
-            console.warn(`[AI] ${model}: reasoning cannot be disabled, retrying anyway — ${message}`);
-            completion = await client.chat.completions.create(requestBody(false), {
-                timeout: timeoutMs,
-                signal: controller.signal,
-            });
+                if (disableReasoning && /reasoning/i.test(message)) {
+                    console.warn(`[AI] ${model}: reasoning cannot be disabled, retrying anyway — ${message}`);
+                    disableReasoning = false;
+                    continue;
+                }
+
+                if (reasoningEffort && /reasoning|thinking|effort|supported values/i.test(message)) {
+                    triedEfforts.add(reasoningEffort);
+                    const listed = /supported values:\s*([a-z0-9_,\s-]+)/i.exec(message)?.[1];
+                    const supported = listed
+                        ? listed.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean)
+                        : [];
+                    const next = supported.length > 0
+                        ? REASONING_EFFORT_LADDER.find(
+                            (level) => supported.includes(level) && !triedEfforts.has(level)
+                        )
+                        : REASONING_EFFORT_LADDER.find((level) => !triedEfforts.has(level));
+
+                    if (!next) throw error;
+
+                    console.warn(
+                        `[AI] ${model}: reasoning_effort=${reasoningEffort} rejected, retrying with ${next} — ${message}`
+                    );
+                    reasoningEffort = next;
+                    continue;
+                }
+
+                throw error;
+            }
         }
+        if (!completion) throw lastError;
     } finally {
         clearTimeout(abortTimer);
     }
@@ -547,7 +584,7 @@ export async function POST(req: NextRequest) {
                     console.warn(
                         `[AI] ${candidate.provider}:${candidate.id} added no unique questions; trying the next candidate`
                     );
-                    noteModelFailure(candidate, "model returned no new questions");
+                    noteModelFailure(candidate);
                 }
             } catch (error) {
                 const reason = error instanceof Error ? error.message : String(error);
@@ -557,7 +594,7 @@ export async function POST(req: NextRequest) {
                     reason,
                     status: (error as { status?: number }).status,
                 });
-                noteModelFailure(candidate, reason);
+                noteModelFailure(candidate);
             }
         }
 

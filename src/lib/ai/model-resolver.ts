@@ -142,6 +142,10 @@ interface CatalogEntry {
     pricing?: { prompt?: string; completion?: string };
     supported_parameters?: string[];
     architecture?: { output_modalities?: string[] };
+    capabilities?: {
+        reasoning?: { supported?: boolean; effort?: string[] };
+        structured_output?: boolean;
+    };
 }
 
 function isNonChatModel(id: string): boolean {
@@ -382,9 +386,16 @@ function scoreCandidate(id: string, entry: CatalogEntry, config: ProviderConfig)
     if (preferredIndex >= 0) score += Math.max(15, 80 - preferredIndex * 12);
 
     const params = entry.supported_parameters || [];
-    if (params.includes("structured_outputs")) score += 20;
+    if (params.includes("structured_outputs") || entry.capabilities?.structured_output) score += 20;
     else if (params.includes("response_format")) score += 10;
     if (params.includes("reasoning")) score -= 10;
+
+    // Free reasoning models answer quiz JSON far faster at minimal effort;
+    // prefer catalog entries that advertise it instead of guessing by name.
+    if (config.name === "opencode" && entry.capabilities?.reasoning?.supported) {
+        if (entry.capabilities.reasoning.effort?.includes("minimal")) score += 25;
+        else score -= 5;
+    }
 
     if (/instruct|chat|turbo|flash|instant|versatile|nemo/.test(lower)) score += 8;
     if (FAST_SIZE_PATTERN.test(lower)) score += 4;
@@ -453,23 +464,17 @@ const cooldowns = new Map<string, number>();
 
 const candidateKey = (candidate: ModelCandidate) => `${candidate.provider}:${candidate.id}`;
 
-/**
- * A call that ran out of time says nothing about the model itself — the next
- * round may still reach it with a fresh budget, so it must not be benched.
- */
-function isBudgetFailure(reason: string): boolean {
-    return /budget|timed? ?out|timeout|abort|deadline/i.test(reason);
-}
-
 /** Clears the cooldown of a model that just produced questions. */
 export function noteModelSuccess(candidate: ModelCandidate): void {
     cooldowns.delete(candidateKey(candidate));
 }
 
-/** Benches a model whose failure was not the request's fault. */
-export function noteModelFailure(candidate: ModelCandidate, reason: string): void {
-    if (isBudgetFailure(reason)) return;
-
+/**
+ * Benches a model after any failure, including a timeout: the next round then
+ * falls through to other providers instead of stalling on the same slow model.
+ * When every model is benched the full chain is returned again.
+ */
+export function noteModelFailure(candidate: ModelCandidate): void {
     for (const [key, until] of cooldowns) {
         if (until <= Date.now()) cooldowns.delete(key);
     }
