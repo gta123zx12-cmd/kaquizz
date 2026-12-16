@@ -33,6 +33,12 @@ export interface GenerationProgress {
     target: number;
     round: number;
     maxRounds: number;
+    /** Latest server status while the model chain is being tried. */
+    status?: string;
+    /** Accumulated reasoning text streamed by the model, if it exposes one. */
+    thinking?: string;
+    /** Provider/model currently answering. */
+    model?: string;
 }
 
 export interface GenerationResult {
@@ -74,8 +80,25 @@ interface GeneratePayload {
     questions?: GeneratedQuestion[];
     remaining?: number;
     model?: string;
+    provider?: string;
     title?: string;
     description?: string;
+}
+
+interface StreamEnvelope {
+    success?: boolean;
+    data?: GeneratePayload;
+    error?: string;
+}
+
+interface StreamEvent {
+    type?: string;
+    message?: string;
+    delta?: string;
+    done?: number;
+    provider?: string;
+    model?: string;
+    payload?: StreamEnvelope;
 }
 
 export async function generateQuestionsUntilComplete({
@@ -100,11 +123,29 @@ export async function generateQuestionsUntilComplete({
 
     const startedAt = Date.now();
     const models = new Set<string>();
+    const preferredModels: string[] = [];
     let rounds = 0;
     let roundsWithoutProgress = 0;
     let error: string | undefined;
     let generatedTitle: string | undefined;
     let generatedDescription: string | undefined;
+
+    let statusText: string | undefined;
+    let thinkingText = "";
+    let activeModel: string | undefined;
+    let inFlightDone = 0;
+
+    const emitProgress = (doneValue: number) => {
+        onProgress?.({
+            done: Math.min(goal, Math.max(collected.length, doneValue)),
+            target: goal,
+            round: rounds,
+            maxRounds: MAX_GENERATION_ROUNDS,
+            ...(statusText ? { status: statusText } : {}),
+            ...(thinkingText ? { thinking: thinkingText } : {}),
+            ...(activeModel ? { model: activeModel } : {}),
+        });
+    };
 
     while (collected.length < goal && rounds < MAX_GENERATION_ROUNDS) {
         if (Date.now() - startedAt > TOTAL_TIME_LIMIT_MS) {
@@ -113,12 +154,12 @@ export async function generateQuestionsUntilComplete({
         }
 
         rounds += 1;
-        onProgress?.({
-            done: collected.length,
-            target: goal,
-            round: rounds,
-            maxRounds: MAX_GENERATION_ROUNDS,
-        });
+        const roundBase = collected.length;
+        inFlightDone = 0;
+        thinkingText = "";
+        activeModel = undefined;
+        statusText = "กำลังเตรียมคำขอไปยัง AI...";
+        emitProgress(roundBase);
 
         let payload: GeneratePayload | null = null;
         let failure: string | undefined;
@@ -132,15 +173,90 @@ export async function generateQuestionsUntilComplete({
                     difficulty,
                     count: Math.min(QUESTIONS_PER_ROUND, goal - collected.length),
                     existingQuestions: collected.map((question) => question.questionText),
+                    stream: true,
+                    ...(preferredModels.length ? { preferredModels } : {}),
                     ...(sourceText?.trim() ? { sourceText: sourceText.trim() } : {}),
                 }),
             });
 
-            const data = await readApiResponse<GeneratePayload>(res);
-            if (data.success && data.data) {
-                payload = data.data;
+            const contentType = res.headers.get("content-type") || "";
+            if (res.ok && contentType.includes("application/x-ndjson") && res.body) {
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = "";
+                let streamPayload: StreamEnvelope | null = null;
+                let gotResult = false;
+
+                const handleEvent = (event: StreamEvent) => {
+                    if (!event || typeof event !== "object") return;
+
+                    if (event.type === "status" && typeof event.message === "string") {
+                        statusText = event.message;
+                        if (event.message.startsWith("กำลังลอง")) {
+                            thinkingText = "";
+                        }
+                        emitProgress(roundBase + inFlightDone);
+                    } else if (event.type === "thinking" && typeof event.delta === "string") {
+                        thinkingText = (thinkingText + event.delta).slice(-4000);
+                        emitProgress(roundBase + inFlightDone);
+                    } else if (event.type === "progress") {
+                        if (typeof event.done === "number") inFlightDone = event.done;
+                        if (typeof event.model === "string") {
+                            activeModel = event.provider ? `${event.provider}:${event.model}` : event.model;
+                        }
+                        emitProgress(roundBase + inFlightDone);
+                    } else if (event.type === "result") {
+                        streamPayload = event.payload || null;
+                        gotResult = true;
+                    }
+                };
+
+                while (!gotResult) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+
+                    let newlineIndex = buffer.indexOf("\n");
+                    while (newlineIndex >= 0) {
+                        const line = buffer.slice(0, newlineIndex).trim();
+                        buffer = buffer.slice(newlineIndex + 1);
+                        if (line) {
+                            try {
+                                handleEvent(JSON.parse(line) as StreamEvent);
+                            } catch {
+                                // Ignore a malformed streaming line.
+                            }
+                        }
+                        if (gotResult) break;
+                        newlineIndex = buffer.indexOf("\n");
+                    }
+                }
+
+                if (gotResult) {
+                    try {
+                        await reader.cancel();
+                    } catch {
+                        // Stream already closed.
+                    }
+                }
+
+                if (!gotResult || !streamPayload) {
+                    failure = "การเชื่อมต่อ AI ขาดหายก่อนได้คำตอบ";
+                } else {
+                    const envelope = streamPayload as StreamEnvelope;
+                    if (envelope.success && envelope.data) {
+                        payload = envelope.data;
+                    } else {
+                        failure = envelope.error || "สร้างคำถามไม่สำเร็จ";
+                    }
+                }
             } else {
-                failure = data.error || "สร้างคำถามไม่สำเร็จ";
+                const data = await readApiResponse<GeneratePayload>(res);
+                if (data.success && data.data) {
+                    payload = data.data;
+                } else {
+                    failure = data.error || "สร้างคำถามไม่สำเร็จ";
+                }
             }
         } catch (networkError) {
             failure =
@@ -156,7 +272,16 @@ export async function generateQuestionsUntilComplete({
             continue;
         }
 
-        if (payload.model) models.add(payload.model);
+        if (payload.model) {
+            models.add(payload.model);
+            if (payload.provider) {
+                const preferredKey = `${payload.provider}:${payload.model}`;
+                const existingIndex = preferredModels.indexOf(preferredKey);
+                if (existingIndex >= 0) preferredModels.splice(existingIndex, 1);
+                preferredModels.unshift(preferredKey);
+                if (preferredModels.length > 3) preferredModels.length = 3;
+            }
+        }
         generatedTitle ||= payload.title;
         generatedDescription ||= payload.description;
 
@@ -165,12 +290,8 @@ export async function generateQuestionsUntilComplete({
             collected = dedupeQuestions([...collected, ...payload.questions]).slice(0, goal);
         }
 
-        onProgress?.({
-            done: collected.length,
-            target: goal,
-            round: rounds,
-            maxRounds: MAX_GENERATION_ROUNDS,
-        });
+        statusText = `ได้แล้ว ${collected.length}/${goal} ข้อ`;
+        emitProgress(collected.length);
 
         if (collected.length === before) {
             roundsWithoutProgress += 1;

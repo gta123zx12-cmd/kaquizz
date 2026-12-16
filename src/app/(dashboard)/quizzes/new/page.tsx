@@ -56,12 +56,14 @@ export default function NewQuizPage() {
     const [isGenerating, setIsGenerating] = useState(false);
     const [generatedQuestions, setGeneratedQuestions] = useState<GeneratedQuestion[]>([]);
     const [generationProgress, setGenerationProgress] = useState<GenerationProgress | null>(null);
+    const [generationSeconds, setGenerationSeconds] = useState(0);
     const [showPreview, setShowPreview] = useState(false);
 
     // Remembers the metadata we wrote ourselves, so a top-up round can correct
     // the question count without overwriting anything the user typed.
     const autoTitle = useRef<string | null>(null);
     const autoDescription = useRef<string | null>(null);
+    const thinkingBoxRef = useRef<HTMLDivElement | null>(null);
 
     // What the user asked for, and how much of it is still missing.
     const aiTargetCount = Math.max(1, Math.min(50, parseInt(aiQuestionCount, 10) || 5));
@@ -70,6 +72,24 @@ export default function NewQuizPage() {
     useEffect(() => {
         checkAuth();
     }, [checkAuth]);
+
+    useEffect(() => {
+        if (!isGenerating) {
+            setGenerationSeconds(0);
+            return;
+        }
+        setGenerationSeconds(0);
+        const timer = window.setInterval(() => {
+            setGenerationSeconds((seconds) => seconds + 1);
+        }, 1000);
+        return () => window.clearInterval(timer);
+    }, [isGenerating]);
+
+    const thinkingText = generationProgress?.thinking || "";
+    useEffect(() => {
+        const box = thinkingBoxRef.current;
+        if (box) box.scrollTop = box.scrollHeight;
+    }, [thinkingText]);
 
     useEffect(() => {
         if (!authLoading && !isAuthenticated) {
@@ -483,6 +503,35 @@ export default function NewQuizPage() {
                                                 ระบบสร้างเป็นชุดย่อยและอัปเดตจำนวนข้อที่เสร็จแล้ว
                                                 พร้อมลองโมเดลและ Provider สำรองให้อัตโนมัติจนครบจำนวน
                                             </p>
+
+                                            <div className="rounded-xl border-[3px] border-line bg-paper/90 p-3 text-left shadow-[4px_4px_0_var(--line)]">
+                                                <div className="flex items-center justify-between gap-2 text-xs font-bold text-ink">
+                                                    <span className="flex items-center gap-1.5">
+                                                        <Brain className="size-4 animate-pulse" />
+                                                        กำลังคิด... {generationSeconds} วินาที
+                                                    </span>
+                                                    {generationProgress?.model && (
+                                                        <span className="truncate text-[11px] font-semibold text-muted-foreground">
+                                                            {generationProgress.model}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <p className="mt-1 text-xs font-semibold text-muted-foreground">
+                                                    {generationProgress?.status || "กำลังเตรียมเริ่มสร้างคำถาม..."}
+                                                </p>
+                                                {thinkingText ? (
+                                                    <div
+                                                        ref={thinkingBoxRef}
+                                                        className="mt-2 max-h-40 overflow-y-auto rounded-lg border-2 border-line/50 bg-paper p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-ink/80"
+                                                    >
+                                                        {thinkingText}
+                                                    </div>
+                                                ) : (
+                                                    <p className="mt-2 text-[11px] font-medium italic text-muted-foreground">
+                                                        โมเดลนี้ไม่ได้ส่งข้อความการคิดมา แต่กำลังทำงานอยู่...
+                                                    </p>
+                                                )}
+                                            </div>
                                         </div>
                                     )}
 

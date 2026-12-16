@@ -128,6 +128,58 @@ function normalizeQuestions(questions: GeneratedQuestion[]): GeneratedQuestion[]
 /** Cap pasted source so prompt + source still fits the context window. */
 const MAX_SOURCE_CHARS = 8_000;
 
+interface GenerationEventMap {
+    status: { message: string };
+    thinking: { delta: string };
+    progress: { done: number; target: number; provider?: string; model?: string };
+    result: { payload: GenerationEnvelope };
+}
+
+type GenerationEvent = {
+    [K in keyof GenerationEventMap]: { type: K } & GenerationEventMap[K];
+}[keyof GenerationEventMap];
+
+type EmitGenerationEvent = (event: GenerationEvent) => void;
+
+interface GenerationEnvelope {
+    success: boolean;
+    data?: {
+        questions: GeneratedQuestion[];
+        topic: string;
+        title?: string;
+        description?: string;
+        requested: number;
+        generatedCount: number;
+        complete: boolean;
+        remaining: number;
+        model?: string;
+        provider?: ProviderName;
+        fallbacksUsed: number;
+    };
+    error?: string;
+}
+
+/** Reads the reasoning text out of a streaming delta across provider formats. */
+function extractReasoningDelta(delta: Record<string, unknown>): string {
+    const direct = delta.reasoning_content ?? delta.reasoning ?? delta.thinking;
+    if (typeof direct === "string") return direct;
+
+    const details = delta.reasoning_details;
+    if (Array.isArray(details)) {
+        return details
+            .map((part) => {
+                if (typeof part === "string") return part;
+                if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+                    return (part as { text: string }).text;
+                }
+                return "";
+            })
+            .join("");
+    }
+
+    return "";
+}
+
 async function generateBatch({
     client,
     provider,
@@ -139,6 +191,7 @@ async function generateBatch({
     batchNumber,
     timeoutMs,
     sourceText,
+    emit,
 }: {
     client: OpenAI;
     provider: ProviderName;
@@ -150,7 +203,9 @@ async function generateBatch({
     batchNumber: number;
     timeoutMs: number;
     sourceText?: string;
+    emit?: EmitGenerationEvent;
 }): Promise<GeneratedQuizContent> {
+    const streaming = !!emit;
     const SYSTEM_PROMPT = `You are a quiz content generator. You MUST respond with ONLY one valid JSON object and nothing else.
 No markdown, no code fences, no explanation, and no prose outside the JSON.
 Create a concise Thai title and description that summarize the actual quiz content; never copy the user's prompt verbatim.
@@ -222,7 +277,8 @@ Rules:
 
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-    let completion;
+    let rawContent: unknown;
+    let finishReason: string | null | undefined;
 
     // Free reasoning models can burn the whole output allowance on hidden
     // thinking and answer with nothing usable, so the switch is sent for them.
@@ -252,16 +308,44 @@ Rules:
         max_tokens: Math.min(64_000, Math.max(4_000, batchCount * 800)),
         ...(disableReasoningNow ? { reasoning: { enabled: false } } : {}),
         ...(reasoningEffortNow ? { reasoning_effort: reasoningEffortNow } : {}),
-    }) as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;
+        ...(streaming ? { stream: true } : {}),
+    }) as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { stream?: boolean };
 
     try {
         let lastError: unknown;
+        let completed = false;
+
         for (let attempt = 1; attempt <= REASONING_EFFORT_LADDER.length + 1; attempt++) {
             try {
-                completion = await client.chat.completions.create(requestBody(disableReasoning, reasoningEffort), {
+                const completion = await client.chat.completions.create(requestBody(disableReasoning, reasoningEffort), {
                     timeout: timeoutMs,
                     signal: controller.signal,
                 });
+
+                if (streaming) {
+                    let content = "";
+                    emit?.({ type: "status", message: `โมเดล ${provider}:${model} กำลังเขียนคำถาม ${batchCount} ข้อ...` });
+
+                    for await (const chunk of completion as unknown as AsyncIterable<{
+                        choices?: { delta?: Record<string, unknown>; finish_reason?: string | null }[];
+                    }>) {
+                        const choice = chunk.choices?.[0];
+                        if (!choice) continue;
+
+                        finishReason = choice.finish_reason ?? finishReason;
+                        const delta = choice.delta || {};
+                        const reasoning = extractReasoningDelta(delta);
+                        if (reasoning) emit?.({ type: "thinking", delta: reasoning });
+                        if (typeof delta.content === "string" && delta.content) content += delta.content;
+                    }
+                    rawContent = content;
+                } else {
+                    const result = completion as OpenAI.Chat.Completions.ChatCompletion;
+                    rawContent = result.choices[0]?.message?.content;
+                    finishReason = result.choices[0]?.finish_reason;
+                }
+
+                completed = true;
                 break;
             } catch (error) {
                 lastError = error;
@@ -269,6 +353,7 @@ Rules:
 
                 if (disableReasoning && /reasoning/i.test(message)) {
                     console.warn(`[AI] ${model}: reasoning cannot be disabled, retrying anyway — ${message}`);
+                    emit?.({ type: "status", message: `โมเดล ${model} ปิด reasoning ไม่ได้ → ลองใหม่โดยไม่ปิด reasoning` });
                     disableReasoning = false;
                     continue;
                 }
@@ -290,6 +375,7 @@ Rules:
                     console.warn(
                         `[AI] ${model}: reasoning_effort=${reasoningEffort} rejected, retrying with ${next} — ${message}`
                     );
+                    emit?.({ type: "status", message: `โมเดล ${model} ไม่รับ reasoning_effort=${reasoningEffort} → ลองด้วย ${next}` });
                     reasoningEffort = next;
                     continue;
                 }
@@ -297,18 +383,16 @@ Rules:
                 throw error;
             }
         }
-        if (!completion) throw lastError;
+        if (!completed) throw lastError;
     } finally {
         clearTimeout(abortTimer);
     }
 
-        const rawContent = completion.choices[0]?.message?.content;
         const responseText = sanitizeAIResponse(
             Array.isArray(rawContent)
                 ? rawContent.map((part) => typeof part === "string" ? part : ("text" in part ? part.text ?? "" : "")).join("")
-                : rawContent || ""
+                : typeof rawContent === "string" ? rawContent : ""
         );
-        const finishReason = completion.choices[0]?.finish_reason;
 
     console.log(
         `[AI batch ${batchNumber}] provider=${provider} model=${model} requested=${batchCount} length=${responseText.length} finish=${finishReason}`
@@ -388,6 +472,7 @@ async function generateUpToTarget({
     alreadyGenerated,
     deadline,
     sourceText,
+    emit,
 }: {
     candidate: ModelCandidate;
     topic: string;
@@ -397,6 +482,7 @@ async function generateUpToTarget({
     alreadyGenerated: GeneratedQuestion[];
     deadline: number;
     sourceText?: string;
+    emit?: EmitGenerationEvent;
 }): Promise<GeneratedQuizContent> {
     const client = getClient(candidate.provider);
     const collected: GeneratedQuestion[] = [...alreadyGenerated];
@@ -431,6 +517,7 @@ async function generateUpToTarget({
                 batchNumber: attempt,
                 timeoutMs: Math.min(remaining, PER_CALL_TIMEOUT_MS),
                 sourceText,
+                emit,
             });
         } catch (error) {
             if (collected.length === alreadyGenerated.length) throw error;
@@ -460,6 +547,13 @@ async function generateUpToTarget({
         console.log(
             `[AI result ${attempt}] provider=${candidate.provider} model=${candidate.id} requested=${requestedCount} accepted=${added}/${generatedContent.questions.length} total=${collected.length}/${totalTarget}`
         );
+        emit?.({
+            type: "progress",
+            done: collected.length,
+            target: totalTarget,
+            provider: candidate.provider,
+            model: candidate.id,
+        });
 
         if (added === 0) {
             consecutiveNoProgress++;
@@ -503,113 +597,143 @@ function describeFailure(failures: ModelFailure[]): string {
     return `สร้างคำถามไม่สำเร็จ — ลองแล้ว ${failures.length} โมเดลจากทุก Provider กรุณาลองใหม่อีกครั้ง หรือเพิ่ม API Key ของ Provider อื่นใน Environment Variables`;
 }
 
-export async function POST(req: NextRequest) {
-    try {
-        const body = await req.json();
-        const { topic, count, difficulty = "medium", existingQuestions = [], sourceText } = body;
+function orderChainByPreferred(chain: ModelCandidate[], preferred: string[]): ModelCandidate[] {
+    if (preferred.length === 0) return chain;
 
-        const cleanTopic = typeof topic === "string" ? topic.trim() : "";
-        const cleanSource = typeof sourceText === "string" ? sourceText.trim().slice(0, MAX_SOURCE_CHARS) : "";
+    const rank = new Map(preferred.map((key, index) => [key, index]));
+    return [...chain].sort((a, b) => {
+        const rankA = rank.get(`${a.provider}:${a.id}`);
+        const rankB = rank.get(`${b.provider}:${b.id}`);
+        if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+        if (rankA !== undefined) return -1;
+        if (rankB !== undefined) return 1;
+        return 0;
+    });
+}
 
-        if ((!cleanTopic && !cleanSource) || !count) {
-            return NextResponse.json(
-                { success: false, error: "กรุณากรอกหัวข้อหรือวางเนื้อข้อสอบ และระบุจำนวนคำถาม" },
-                { status: 400 }
-            );
+/** True when the failure is about the provider key, not this single model. */
+function isProviderKeyFailure(status: number | undefined, reason: string): boolean {
+    if (status === 401 || status === 402 || status === 403) return true;
+    return /invalid[_ ]?api[_ ]?key|incorrect api key|api key.*(invalid|missing|not valid)|unauthorized|entitlement|subscription required|insufficient[_ ]?quota|billing/i.test(
+        reason
+    );
+}
+
+async function runGeneration({
+    cleanTopic,
+    cleanSource,
+    difficulty,
+    totalTarget,
+    seedExistingQuestions,
+    preferredModels,
+    emit,
+}: {
+    cleanTopic: string;
+    cleanSource: string;
+    difficulty: string;
+    totalTarget: number;
+    seedExistingQuestions: string[];
+    preferredModels: string[];
+    emit?: EmitGenerationEvent;
+}): Promise<{ status: number; body: GenerationEnvelope }> {
+    // Started before the catalog is read, so listing models also counts
+    // against the request budget.
+    const deadline = Date.now() + GENERATION_BUDGET_MS;
+
+    // No model is pinned — the chain is read live from the providers.
+    const chain = orderChainByPreferred(await resolveModelChain(), preferredModels);
+
+    if (chain.length === 0) {
+        return {
+            status: 503,
+            body: {
+                success: false,
+                error: "ไม่พบ AI Model ที่พร้อมใช้งาน — กรุณาตรวจสอบ API Key ของ Gemini / OpenCode / OpenRouter / NVIDIA / Groq / Cerebras / Mistral",
+            },
+        };
+    }
+
+    emit?.({ type: "status", message: `พบ ${chain.length} โมเดลที่พร้อมใช้งาน กำลังเริ่มสร้าง...` });
+
+    const failures: ModelFailure[] = [];
+
+    let questions: GeneratedQuestion[] = [];
+    let generatedTitle: string | undefined;
+    let generatedDescription: string | undefined;
+    let usedCandidate: ModelCandidate | null = null;
+    const skippedProviders = new Set<ProviderName>();
+
+    for (const candidate of chain) {
+        if (questions.length >= totalTarget) break;
+        if (skippedProviders.has(candidate.provider)) continue;
+
+        const remaining = deadline - Date.now();
+        if (remaining < MIN_CALL_MS) {
+            failures.push({ model: candidate.id, reason: "generation budget exhausted" });
+            emit?.({ type: "status", message: "หมดเวลาการทำงานรอบนี้ กำลังส่งผลลัพธ์ที่ได้..." });
+            break;
         }
 
-        const totalTarget = Math.min(Math.max(parseInt(count.toString() || "5"), 1), 50);
+        emit?.({ type: "status", message: `กำลังลอง ${candidate.provider}:${candidate.id}...` });
 
-        // Started before the catalog is read, so listing models also counts
-        // against the request budget.
-        const deadline = Date.now() + GENERATION_BUDGET_MS;
+        try {
+            const generated = await generateUpToTarget({
+                candidate,
+                topic: cleanTopic,
+                difficulty,
+                totalTarget,
+                existingQuestions: seedExistingQuestions,
+                alreadyGenerated: questions,
+                deadline,
+                sourceText: cleanSource || undefined,
+                emit,
+            });
 
-        // Questions the client already holds from earlier rounds. Passing them
-        // back in is what lets a short round be topped up without repeats.
-        const seedExistingQuestions = (Array.isArray(existingQuestions) ? existingQuestions : [])
-            .filter((question): question is string => typeof question === "string")
-            .map((question) => question.trim())
-            .filter(Boolean);
-
-        // No model is pinned — the chain is read live from the providers.
-        const chain = await resolveModelChain();
-
-        if (chain.length === 0) {
-            return NextResponse.json(
-                {
-                    success: false,
-                    error: "ไม่พบ AI Model ที่พร้อมใช้งาน — กรุณาตรวจสอบ API Key ของ Gemini / OpenCode / OpenRouter / NVIDIA / Groq / Cerebras / Mistral",
-                },
-                { status: 503 }
-            );
-        }
-
-        const failures: ModelFailure[] = [];
-
-        let questions: GeneratedQuestion[] = [];
-        let generatedTitle: string | undefined;
-        let generatedDescription: string | undefined;
-        let usedCandidate: ModelCandidate | null = null;
-
-        for (const candidate of chain) {
-            if (questions.length >= totalTarget) break;
-
-            const remaining = deadline - Date.now();
-            if (remaining < MIN_CALL_MS) {
-                failures.push({ model: candidate.id, reason: "generation budget exhausted" });
-                break;
-            }
-
-            try {
-                const generated = await generateUpToTarget({
-                    candidate,
-                    topic: cleanTopic,
-                    difficulty,
-                    totalTarget,
-                    existingQuestions: seedExistingQuestions,
-                    alreadyGenerated: questions,
-                    deadline,
-                    sourceText: cleanSource || undefined,
-                });
-
-                if (generated.questions.length > questions.length) {
-                    questions = generated.questions;
-                    generatedTitle ||= generated.title;
-                    generatedDescription ||= generated.description;
-                    usedCandidate = candidate;
-                    noteModelSuccess(candidate);
-                } else {
-                    // The model answered without adding anything new. Bench it
-                    // briefly so the next round does not pay for it again.
-                    console.warn(
-                        `[AI] ${candidate.provider}:${candidate.id} added no unique questions; trying the next candidate`
-                    );
-                    noteModelFailure(candidate);
-                }
-            } catch (error) {
-                const reason = error instanceof Error ? error.message : String(error);
-                console.error(`[AI] ${candidate.provider}:${candidate.id} failed — ${reason}`);
-                failures.push({
-                    model: candidate.id,
-                    reason,
-                    status: (error as { status?: number }).status,
-                });
+            if (generated.questions.length > questions.length) {
+                questions = generated.questions;
+                generatedTitle ||= generated.title;
+                generatedDescription ||= generated.description;
+                usedCandidate = candidate;
+                noteModelSuccess(candidate);
+            } else {
+                // The model answered without adding anything new. Bench it
+                // briefly so the next round does not pay for it again.
+                console.warn(
+                    `[AI] ${candidate.provider}:${candidate.id} added no unique questions; trying the next candidate`
+                );
+                emit?.({ type: "status", message: `${candidate.provider}:${candidate.id} ไม่ได้คำถามใหม่ → ลองตัวถัดไป` });
                 noteModelFailure(candidate);
             }
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            const status = (error as { status?: number }).status;
+            console.error(`[AI] ${candidate.provider}:${candidate.id} failed — ${reason}`);
+            failures.push({
+                model: candidate.id,
+                reason,
+                status,
+            });
+            if (isProviderKeyFailure(status, reason)) {
+                skippedProviders.add(candidate.provider);
+                emit?.({ type: "status", message: `${candidate.provider} มีปัญหา API Key → ข้ามไป provider ถัดไป` });
+            } else {
+                emit?.({ type: "status", message: `${candidate.provider}:${candidate.id} ไม่สำเร็จ → เปลี่ยนไปโมเดล/provider ถัดไป` });
+            }
+            noteModelFailure(candidate);
         }
+    }
 
-        if (questions.length === 0) {
-            return NextResponse.json(
-                { success: false, error: describeFailure(failures) },
-                { status: 502 }
-            );
-        }
+    if (questions.length === 0) {
+        return { status: 502, body: { success: false, error: describeFailure(failures) } };
+    }
 
-        // `complete` and `remaining` are what the client checks before asking
-        // for another round: a short answer is never presented as a finished one.
-        const remaining = Math.max(0, totalTarget - questions.length);
+    // `complete` and `remaining` are what the client checks before asking
+    // for another round: a short answer is never presented as a finished one.
+    const remaining = Math.max(0, totalTarget - questions.length);
 
-        return NextResponse.json({
+    return {
+        status: 200,
+        body: {
             success: true,
             data: {
                 questions,
@@ -624,7 +748,105 @@ export async function POST(req: NextRequest) {
                 provider: usedCandidate?.provider,
                 fallbacksUsed: failures.length,
             },
-        });
+        },
+    };
+}
+
+export async function POST(req: NextRequest) {
+    try {
+        const body = await req.json();
+        const { topic, count, difficulty = "medium", existingQuestions = [], sourceText } = body;
+        const wantsStream = body.stream === true;
+        const preferredModels = (Array.isArray(body.preferredModels) ? body.preferredModels : [])
+            .filter((model: unknown): model is string => typeof model === "string")
+            .slice(0, 10);
+
+        const cleanTopic = typeof topic === "string" ? topic.trim() : "";
+        const cleanSource = typeof sourceText === "string" ? sourceText.trim().slice(0, MAX_SOURCE_CHARS) : "";
+
+        if ((!cleanTopic && !cleanSource) || !count) {
+            return NextResponse.json(
+                { success: false, error: "กรุณากรอกหัวข้อหรือวางเนื้อข้อสอบ และระบุจำนวนคำถาม" },
+                { status: 400 }
+            );
+        }
+
+        const totalTarget = Math.min(Math.max(parseInt(count.toString() || "5"), 1), 50);
+
+        // Questions the client already holds from earlier rounds. Passing them
+        // back in is what lets a short round be topped up without repeats.
+        const seedExistingQuestions = (Array.isArray(existingQuestions) ? existingQuestions : [])
+            .filter((question): question is string => typeof question === "string")
+            .map((question) => question.trim())
+            .filter(Boolean);
+
+        const task = {
+            cleanTopic,
+            cleanSource,
+            difficulty,
+            totalTarget,
+            seedExistingQuestions,
+            preferredModels,
+        };
+
+        if (wantsStream) {
+            const encoder = new TextEncoder();
+            let cancelled = false;
+
+            const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    let closed = false;
+                    const close = () => {
+                        if (closed) return;
+                        closed = true;
+                        try {
+                            controller.close();
+                        } catch {
+                            // Client disconnected.
+                        }
+                    };
+                    const emit: EmitGenerationEvent = (event) => {
+                        if (closed || cancelled) return;
+                        try {
+                            controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+                        } catch {
+                            closed = true;
+                        }
+                    };
+
+                    runGeneration({ ...task, emit })
+                        .then((outcome) => {
+                            emit({ type: "result", payload: outcome.body });
+                            close();
+                        })
+                        .catch((error) => {
+                            console.error("AI Generation Error:", error);
+                            emit({
+                                type: "result",
+                                payload: {
+                                    success: false,
+                                    error: "เกิดข้อผิดพลาดในการสร้างคำถาม — กรุณาลองใหม่อีกครั้ง",
+                                },
+                            });
+                            close();
+                        });
+                },
+                cancel() {
+                    cancelled = true;
+                },
+            });
+
+            return new Response(stream, {
+                headers: {
+                    "Content-Type": "application/x-ndjson; charset=utf-8",
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                },
+            });
+        }
+
+        const outcome = await runGeneration(task);
+        return NextResponse.json(outcome.body, { status: outcome.status });
     } catch (error) {
         console.error("AI Generation Error:", error);
         return NextResponse.json(
