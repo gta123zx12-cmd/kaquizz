@@ -456,7 +456,7 @@ function describeFailure(failures: ModelFailure[]): string {
     // 404/410 mean the catalog advertised a model the provider will not serve.
     const providerRejectStatuses = new Set([401, 402, 403, 404, 410]);
     if (failures.every((f) => f.status !== undefined && providerRejectStatuses.has(f.status))) {
-        return `AI Provider ปฏิเสธการเชื่อมต่อทุกโมเดล (${failures.length} โมเดล) — ตรวจสอบ API Key ของ Gemini / OpenRouter / NVIDIA / Groq / Cerebras / Mistral`;
+        return `AI Provider ปฏิเสธการเชื่อมต่อทุกโมเดล (${failures.length} โมเดล) — ตรวจสอบ API Key ของ Gemini / OpenCode / OpenRouter / NVIDIA / Groq / Cerebras / Mistral`;
     }
 
     if (failures.every((f) => f.status === 429)) {
@@ -501,7 +501,7 @@ export async function POST(req: NextRequest) {
             return NextResponse.json(
                 {
                     success: false,
-                    error: "ไม่พบ AI Model ที่พร้อมใช้งาน — กรุณาตรวจสอบ API Key ของ Gemini / OpenRouter / NVIDIA / Groq / Cerebras / Mistral",
+                    error: "ไม่พบ AI Model ที่พร้อมใช้งาน — กรุณาตรวจสอบ API Key ของ Gemini / OpenCode / OpenRouter / NVIDIA / Groq / Cerebras / Mistral",
                 },
                 { status: 503 }
             );

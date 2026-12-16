@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 
 /**
@@ -9,8 +10,8 @@ import OpenAI from "openai";
  * (Gemini is pinned to a single flash-lite model), and those entries skip the
  * catalog request entirely.
  *
- * Provider order defaults to Gemini → Gemini(2nd key) → OpenRouter → NVIDIA →
- * Groq → Cerebras → Mistral, and can be changed with AI_PROVIDER_ORDER. A
+ * Provider order defaults to OpenCode → Gemini → Gemini(2nd key) → OpenRouter →
+ * NVIDIA → Groq → Cerebras → Mistral, and can be changed with AI_PROVIDER_ORDER. A
  * provider without an API key is skipped, so adding a key simply lengthens the
  * chain. The second Gemini key exists because free tiers are rate limited per
  * key, which makes it a genuine fallback rather than a duplicate.
@@ -24,6 +25,7 @@ import OpenAI from "openai";
 export type ProviderName =
     | "gemini"
     | "gemini2"
+    | "opencode"
     | "openrouter"
     | "nvidia"
     | "groq"
@@ -42,6 +44,8 @@ interface ProviderConfig {
     defaultHeaders?: Record<string, string>;
     /** Only zero-cost catalog entries may be used (OpenRouter). */
     freeOnly?: boolean;
+    /** Paid models only: skip catalog entries whose id contains "free". */
+    skipFree?: boolean;
     /**
      * Known-good chat models, matched as substrings of the catalog id and
      * ranked by position. Catalog entries that match these float to the front
@@ -130,6 +134,7 @@ const FAST_SIZE_PATTERN = /(?:^|\D)(?:1b|1\.5b|2b|3b|4b|7b|8b|9b|12b|14b|20b|24b
 /** Shape of the extra metadata OpenRouter returns on `/models`. */
 interface CatalogEntry {
     id?: string;
+    type?: string;
     created?: number;
     context_length?: number;
     pricing?: { prompt?: string; completion?: string };
@@ -151,6 +156,9 @@ const GEMINI_MODEL = "gemini-flash-lite-latest";
 const GEMINI_BASE_URL =
     process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai";
 
+/** Stable per-process session id required by OpenCode Go's routing. */
+const OPENCODE_SESSION_ID = randomUUID();
+
 function getProviders(): ProviderConfig[] {
     const providers: ProviderConfig[] = [
         {
@@ -167,6 +175,34 @@ function getProviders(): ProviderConfig[] {
             baseURL: GEMINI_BASE_URL,
             apiKey: process.env.GEMINI_API_KEY2 || "",
             pinned: [GEMINI_MODEL],
+        },
+        {
+            // OpenCode Go subscription, OpenAI-compatible endpoint.
+            name: "opencode",
+            baseURL: "https://opencode.ai/inference/go/openai/v1",
+            apiKey: process.env.OPENCODE_API_KEY || process.env.OPENCODE_GO_API_KEY || "",
+            defaultHeaders: {
+                "User-Agent": "kaquiz/1.0",
+                "x-opencode-session": OPENCODE_SESSION_ID,
+            },
+            skipFree: true,
+            preferred: [
+                "glm-5.3-flash",
+                "qwen3.8-flash",
+                "gemini-4-argon",
+                "claude-haiku-5-5",
+                "gpt-5.6-luna",
+                "gpt-6-luna",
+                "minimax-m3.1-flash",
+                "minimax-m3",
+                "deepseek-v4.1-flash",
+                "kimi-k3",
+                "qwen3.7-plus",
+                "glm-5.4",
+                "qwen3.8-max",
+                "kimi-k3.1-pro",
+                "deepseek-v4-pro",
+            ],
         },
         {
             name: "openrouter",
@@ -237,6 +273,7 @@ function getProviders(): ProviderConfig[] {
 }
 
 const DEFAULT_PROVIDER_ORDER: ProviderName[] = [
+    "opencode",
     "gemini",
     "gemini2",
     "openrouter",
@@ -374,8 +411,10 @@ function rankCandidates(entries: CatalogEntry[], config: ProviderConfig): ModelC
 
         const id = normalizeModelId(entry.id);
         if (!id || seen.has(id)) continue;
+        if (entry.type && entry.type !== "chat") continue;
         if (!outputsText(entry) || isNonChatModel(id)) continue;
         if (config.freeOnly && !isFreeOpenRouterModel(entry)) continue;
+        if (config.skipFree && /free/i.test(id)) continue;
 
         seen.add(id);
         scored.push({
